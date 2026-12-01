@@ -1,0 +1,283 @@
+--- a/apps/desktop/src/renderer/features/cc-agent/hooks/useOrcaWorkerSelection.ts
++++ b/apps/desktop/src/renderer/features/cc-agent/hooks/useOrcaWorkerSelection.ts
+@@ -71,6 +71,12 @@
+   const [focusWorkerPinnedSessionId, setFocusWorkerPinnedSessionId] = useState<string | null>(null);
+   const activeFocusWorkerHintRevisionRef = useRef(0);
+   const selectionIntentGenerationRef = useRef(0);
++  const [clickedWorker, setClickedWorker] = useState<{
++    leadSessionId: string;
++    workerId: string;
++    generation: number;
++  } | null>(null);
++  const focusWrite = useRef<Promise<void> | null>(null);
+   const pendingFocusTimeoutRef = useRef<number | null>(null);
+   const acknowledgingDoneWorkerIdsRef = useRef<Set<string>>(new Set());
+   const focusWorkerSessionIdRef = useRef(focusWorkerSessionId);
+@@ -83,6 +89,8 @@
+     null,
+   );
+ 
++  const clickedWorkerId = clickedWorker?.leadSessionId === leadSessionId &&
++    clickedWorker.generation === selectionIntentGenerationRef.current ? clickedWorker.workerId : null;
+   const urlWorkerSessionId = searchParams.get('worker');
+   const focusWorkerHintSessionId = focusWorkerSessionId || focusWorkerPinnedSessionId;
+   const explicitWorkerSessionId = focusWorkerHintSessionId || urlWorkerSessionId;
+@@ -103,6 +111,7 @@
+     setFocusWorkerPinnedSessionId(null);
+     setPendingFocusWorkerSessionId(null);
+     setEditWorkerId(null);
++    return () => { selectionIntentGenerationRef.current += 1; };
+   }, [leadSessionId]);
+ 
+   const searchJumpWorkerSessionId = useMemo(
+@@ -234,6 +243,10 @@
+         pendingFocusWorkerSessionId === focusWorkerHintSessionId;
+       if (shouldWaitForPendingFocusWorker) return null;
+     }
++    if (clickedWorkerId) {
++      const target = workers.find((worker) => worker.workerId === clickedWorkerId);
++      if (target) return target;
++    }
+     if (focusedWorker) return focusedWorker;
+     if (urlWorkerSessionId) {
+       const explicitWorkerRecord = workers.find((w) => w.sessionId === urlWorkerSessionId);
+@@ -241,6 +254,7 @@
+     }
+     return workers[0] ?? null;
+   }, [
++    clickedWorkerId,
+     effectiveSearchJumpWorkerSessionId,
+     focusWorkerHintSessionId,
+     focusedWorker,
+@@ -249,6 +263,8 @@
+     workers,
+   ]);
+   const selectedWorkerId = selectedWorkerRecord?.workerId ?? null;
++  const visibleSelection = useRef<string | null>(null);
++  visibleSelection.current = viewVisible ? selectedWorkerId : null;
+   const workerSessionId = selectedWorkerRecord?.sessionId ?? null;
+   const editWorker = useMemo(
+     () => (editWorkerId ? workers.find((w) => w.workerId === editWorkerId) ?? null : null),
+@@ -290,7 +306,7 @@
+   );
+ 
+   const visibleDoneWorkerId =
+-    viewVisible && selectedWorkerRecord?.status === 'done' ? selectedWorkerRecord.workerId : null;
++    viewVisible && selectedWorkerRecord?.status === 'done' && clickedWorkerId !== selectedWorkerRecord.workerId ? selectedWorkerRecord.workerId : null;
+ 
+   useEffect(() => {
+     if (!visibleDoneWorkerId) return;
+@@ -372,36 +388,44 @@
+   const handleSwitchFocus = useCallback(
+     (workerId: string) => {
+       clearSelectionHints();
+-      const worker = workersRef.current.find((item) => item.workerId === workerId);
+-      const isDone = worker?.status === 'done';
+-      // 只有对话真的可见才算看过结果；看不到对话(如分离窗只显示占位)时选中不确认、
+-      // 不清提醒，等对话可见后由 visibleDoneWorkerId 的 effect 确认。
+-      const acknowledgeDone = isDone && viewVisible;
++      const generation = selectionIntentGenerationRef.current;
++      const isCurrent = () => selectionIntentGenerationRef.current === generation;
++      setClickedWorker({ leadSessionId, workerId, generation });
++
++      // Serialize writes but drop intermediate clicks that haven't left this window.
++      const persist = async () => {
++        if (!isCurrent()) return;
++        await orcaWorkflowsFor(leadSessionId).switchFocus({
++          leadSessionId,
++          workerIdOrLabel: workerId,
++        });
++      };
++      const previous = focusWrite.current;
++      const write = previous ? previous.then(persist, persist) : persist();
++      focusWrite.current = write;
+       void (async () => {
+         try {
+-          const workflows = orcaWorkflowsFor(leadSessionId);
+-          await workflows.switchFocus({
+-            leadSessionId,
+-            workerIdOrLabel: workerId,
+-          });
+-          let acknowledged = false;
+-          if (acknowledgeDone) {
+-            try {
+-              acknowledged = await acknowledgeDoneWorker(workerId);
+-            } catch (err: unknown) {
+-              const msg = err instanceof Error ? err.message : String(err);
+-              toast.error(msg);
+-            }
++          await write;
++          if (!isCurrent()) return;
++          const target = workersRef.current.find((w) => w.workerId === workerId);
++          const done = target?.status === 'done';
++          try {
++            if (done && visibleSelection.current === workerId) await acknowledgeDoneWorker(workerId);
++            if (!done) clearWorkerAttention(workerId);
++          } finally {
++            // The worker-changed broadcast can publish the confirmed focus before
++            // the invoke returns. Only reconcile if we still need fresh state.
++            if (isCurrent() && (done || !target?.focused)) await refresh();
+           }
+-          if (!isDone || acknowledged) clearWorkerAttention(workerId);
+-          await refresh();
+         } catch (err: unknown) {
+-          const msg = err instanceof Error ? err.message : String(err);
+-          toast.error(msg);
++          if (isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
++        } finally {
++          if (focusWrite.current === write) focusWrite.current = null;
++          if (isCurrent()) setClickedWorker(null);
+         }
+       })();
+     },
+-    [acknowledgeDoneWorker, clearSelectionHints, leadSessionId, refresh, viewVisible],
++    [acknowledgeDoneWorker, clearSelectionHints, leadSessionId, refresh],
+   );
+ 
+   const handleArchiveWorker = useCallback(
+--- a/apps/desktop/src/renderer/features/cc-agent/CCAgentSessionView.tsx
++++ b/apps/desktop/src/renderer/features/cc-agent/CCAgentSessionView.tsx
+@@ -198,13 +198,8 @@
+ import { PlanViewerCard } from '@/components/new-chat/PlanViewerCard';
+ import { PlanActionCard } from '@/components/new-chat/PlanActionCard';
+ import { InteractionPromptHost } from '@/components/interaction-portal';
+-import { BrandLoadingMark } from '@/components/branding/BrandLoadingMark';
+-import { useInitialPaint } from '@/hooks/useInitialPaint';
+-import {
+-  MessageStream,
+-  RENDER_WINDOW_INITIAL_ITEMS,
+-  type InlinePlanVisibility,
+-} from '@/components/chat/MessageStream';
++import { SessionMessageStream } from './SessionMessageStream';
++import type { InlinePlanVisibility } from '@/components/chat/MessageStream';
+ import {
+   readSendFollowCancelGeneration,
+   tryRequestFollowLatest,
+@@ -917,14 +912,6 @@
+       });
+     },
+   };
+-}
+-
+-function SessionMessageStream(props: React.ComponentProps<typeof MessageStream>) {
+-  const ready = useInitialPaint(() =>
+-    !!props.hasMoreMessages || props.messages.length >= RENDER_WINDOW_INITIAL_ITEMS,
+-  );
+-  if (ready) return <MessageStream {...props} />;
+-  return <div className="flex h-full items-center justify-center"><BrandLoadingMark /></div>;
+ }
+ 
+ function LocalHistoryLoading({ sessionId }: { sessionId: string }) {
+@@ -6694,6 +6681,7 @@
+     <BotChatQuoteProvider value={botChatQuote}>
+     <MessageReadAloudContext.Provider value={messageReadAloud.value}>
+     <SessionMessageStream
++      workerPane={!!orcaMode}
+       pendingMessages={pendingMessages}
+       renderPendingMessage={renderPendingMessage}
+       header={messageStreamHeader}
+--- a/apps/desktop/src/renderer/components/chat/MessageStream.tsx
++++ b/apps/desktop/src/renderer/components/chat/MessageStream.tsx
+@@ -461,6 +461,7 @@
+ import { hasReviewableTurnChanges, type TurnChangeSetSummary } from '../../../shared/turnChangeSet';
+ 
+ interface MessageStreamProps {
++  reuseWorkerHistory?: boolean;
+   pendingMessages?: readonly ChatMessage[];
+   renderPendingMessage?: (message: ChatMessage, pluginUi: PluginUiMessageCandidates) => ReactNode;
+   /** Content before history, sharing its scrolling and measured content height. */
+@@ -2761,6 +2762,12 @@
+   return projection;
+ }
+ 
++// Keep the active worker plus two previous panes, and only settled projections. The complete dependency
++// list below guards mutable card versions, controller/owner changes and history pages.
++type WorkerHistoryProjections = Map<HistoryViewController<HistoryChatMessage>, ReturnType<typeof createStreamingMessageProjection>>;
++const workerHistoryByOwner = new WeakMap<ReturnType<typeof getDataOwnerGeneration>, WorkerHistoryProjections>();
++const noLiveHistory: readonly HistoryChatMessage[] = [];
++
+ /** Build the displayed remote history without evaluating the raw transcript fallback. */
+ export function buildMessageStreamRenderProjection({
+   historyView,
+@@ -2773,6 +2780,7 @@
+   renderOptions,
+   generatedFilesItemCache,
+   historyProjection,
++  reuseWorkerHistory,
+   buildRaw,
+ }: {
+   historyView: HistoryViewController<HistoryChatMessage> | null | undefined;
+@@ -2784,6 +2792,7 @@
+   ghostCardSnapshot?: Parameters<typeof buildRenderItems>[2];
+   renderOptions?: Parameters<typeof buildRenderItems>[3];
+   generatedFilesItemCache: Map<string, GeneratedFilesRenderItemRef>;
++  reuseWorkerHistory?: boolean;
+   /** Mounted-view cache for ready history, separate from the raw fallback. */
+   historyProjection?: ReturnType<typeof createStreamingMessageProjection>;
+   buildRaw: () => RenderProjection;
+@@ -2854,10 +2863,28 @@
+         singleResultMap: results,
+       };
+     };
+-    if (!historyProjection) return buildHistory();
++    const settledWorker = reuseWorkerHistory && !isSessionStreaming &&
++      historyLiveMessages.length === 0 && !handoff?.pending.size && !handoff?.tail.size;
++    let project = historyProjection;
++    if (settledWorker) {
++      const owner = getDataOwnerGeneration();
++      let recentWorkerHistory = workerHistoryByOwner.get(owner);
++      if (!recentWorkerHistory) {
++        recentWorkerHistory = new Map();
++        workerHistoryByOwner.set(owner, recentWorkerHistory);
++      }
++      project = recentWorkerHistory.get(historyView) ?? createStreamingMessageProjection();
++      recentWorkerHistory.delete(historyView);
++      recentWorkerHistory.set(historyView, project);
++      if (recentWorkerHistory.size > 3) {
++        const oldest = recentWorkerHistory.keys().next();
++        if (!oldest.done) recentWorkerHistory.delete(oldest.value);
++      }
++    }
++    if (!project) return buildHistory();
+     const tail = historyLiveMessages.at(-1);
+-    return historyProjection(
+-      historyLiveMessages,
++    return project(
++      settledWorker ? noLiveHistory : historyLiveMessages,
+       [
+         getDataOwnerGeneration(),
+         historyView,
+@@ -2882,7 +2909,7 @@
+       buildHistory,
+       // Already-grouped history can only replace a standalone unsealed tail.
+       // Bot ordering and completed-answer grouping remain content dependent.
+-      isSessionStreaming &&
++      settledWorker || isSessionStreaming &&
+         !renderOptions?.botSessionId &&
+         !!tail &&
+         !isCompletedAssistantMessage(tail),
+@@ -3299,6 +3326,7 @@
+ });
+ 
+ export function MessageStream({
++  reuseWorkerHistory,
+   header,
+   footer,
+   pendingMessages,
+@@ -3616,7 +3644,7 @@
+   // parsed image targets without retaining state beyond the session mount.
+   const markdownImageTargetCacheRef = useRef<MarkdownImageTargetCache>(new Map());
+   const { items: ungroupedRenderItems, singleResultMap } = useMemo(() => buildMessageStreamRenderProjection({
+-    historyView, historySnapshot, historyLiveMessages, isSessionStreaming, handoff,
++    historyView, historySnapshot, historyLiveMessages, isSessionStreaming, handoff, reuseWorkerHistory,
+     taskUpdates, ghostCardSnapshot,
+     historyProjection,
+     generatedFilesItemCache: generatedFilesItemCacheRef.current,
+@@ -3684,6 +3712,7 @@
+     simplifiedBotConversation,
+     sessionId,
+     streamProjection,
++    reuseWorkerHistory,
+     historyProjection,
+   ]);
+   const assistantsWithFollowingUserBoundary = useMemo(
